@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShowroomSaathi · Staff dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">S</span> ShowroomSaathi <small>Staff dashboard · Saathi Motors</small></div>
+  <nav><a href="/" target="_blank">Call screen ↗</a><a class="active" href="/dashboard">Dashboard</a></nav>
+</header>
+
+<main class="dash">
+  <section class="kpis" id="kpis"></section>
+
+  <section class="grid2">
+    <div class="panel">
+      <div class="h3">🧑‍💼 Handoff queue</div>
+      <div class="muted small">Judgment calls routed to staff, with reason and call summary.</div>
+      <div id="handoffs" class="list"></div>
+    </div>
+    <div class="panel">
+      <div class="h3">📞 Calls</div>
+      <div class="muted small">Select a call to see its live transcript and actions.</div>
+      <div id="calls" class="list"></div>
+    </div>
+  </section>
+
+  <section class="panel" id="detail" hidden>
+    <div class="h3" id="detailTitle"></div>
+    <div class="grid2">
+      <div><div class="muted small">Transcript</div><div id="dTranscript" class="transcript small-tr"></div></div>
+      <div><div class="muted small">Actions</div><div id="dActions" class="list"></div></div>
+    </div>
+  </section>
+
+  <section class="grid3">
+    <div class="panel"><div class="h3">🚗 Test drives & 📇 CRM leads</div><div id="leads" class="list"></div></div>
+    <div class="panel"><div class="h3">💬 WhatsApp outbox (mock) & 🎫 Tickets</div><div id="outbox" class="list"></div></div>
+    <div class="panel"><div class="h3">❓ Unanswered questions</div>
+      <div class="muted small">Add these to the knowledge base.</div><div id="unanswered" class="list"></div></div>
+  </section>
+  <footer class="muted small" id="foot"></footer>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const ago = t => { const s = Math.round(Date.now()/1000 - t); return s < 60 ? s + 's ago' : Math.round(s/60) + 'm ago'; };
+let selected = null, S = null;
+
+function kpi(label, value, sub=''){ return `<div class="kpi"><div class="kv">${value ?? '–'}</div><div class="kl">${label}</div><div class="ks">${sub}</div></div>`; }
+
+function render(){
+  const m = S.metrics;
+  $('#kpis').innerHTML =
+    kpi('Calls answered', m.calls_answered, `${m.calls_live} live now`) +
+    kpi('Resolved without a human', m.resolved_without_human, m.resolution_rate != null ? m.resolution_rate + '% of completed calls' : '') +
+    kpi('Handoffs to staff', m.handoffs, 'with call summary') +
+    kpi('Test drives booked', m.test_drives_booked, `${m.leads} CRM leads`) +
+    kpi('Response latency p50', m.latency_p50_ms != null ? m.latency_p50_ms + ' ms' : null, m.latency_p90_ms != null ? 'p90 ' + m.latency_p90_ms + ' ms' : 'speech end → first audio') +
+    kpi('Cost / resolved enquiry', m.cost_per_resolved_inr != null ? '₹' + m.cost_per_resolved_inr : null, 'AI tokens, est. · total ₹' + m.total_cost_inr);
+
+  $('#handoffs').innerHTML = S.handoffs.map(h => `
+    <div class="item ${h.status === 'open' ? 'handoff' : ''}">
+      <div class="ah"><b>${esc(h.id)} · ${esc(h.reason.replace('_',' '))}</b><span class="tag">${esc(h.mode)}</span></div>
+      <div>${esc(h.summary)}</div>
+      <div class="muted small">${esc(h.customer_name)} ${esc(h.phone)} · → ${esc(h.assigned_to)} · ${esc(h.call_id)} · ${ago(h.at)}</div>
+      ${h.status === 'open' ? `<button class="btn small" onclick="claim('${h.id}')">Take over</button>` : '<span class="tag ok">claimed</span>'}
+    </div>`).join('') || '<div class="empty">No handoffs yet.</div>';
+
+  $('#calls').innerHTML = S.calls.map(c => {
+    const last = c.transcript[c.transcript.length - 1];
+    return `<div class="item clickable ${selected === c.id ? 'sel' : ''}" onclick="sel('${c.id}')">
+      <div class="ah"><b>${c.id}</b><span class="tag ${c.status === 'live' ? 'live' : c.status === 'handed_off' ? 'warn' : 'ok'}">${c.status.replace(/_/g,' ')}</span></div>
+      <div class="muted small">${ago(c.started_at)} · ${c.actions.length} actions · ${c.policy_flags.length ? '🛡️ ' + c.policy_flags.join(', ') + ' · ' : ''}₹${c.cost_inr}</div>
+      ${last ? `<div class="small">${last.role === 'user' ? 'Caller' : 'Saathi'}: ${esc(last.text.slice(-120))}</div>` : ''}
+    </div>`; }).join('') || '<div class="empty">No calls yet. Open the call screen and start one.</div>';
+
+  const c = S.calls.find(c => c.id === selected);
+  $('#detail').hidden = !c;
+  if (c) {
+    $('#detailTitle').textContent = `${c.id} · ${c.status.replace(/_/g,' ')}` + (c.latencies_ms.length ? ` · latency ${c.latencies_ms.join(', ')} ms` : '');
+    $('#dTranscript').innerHTML = c.transcript.map(t => `<div class="bubble ${t.role}"><span class="who">${t.role === 'user' ? 'Caller' : 'Saathi'}</span>${esc(t.text)}</div>`).join('');
+    $('#dActions').innerHTML = c.actions.map(a => `<div class="item"><b>${esc(a.tool)}</b> <span class="muted small">${a.ms} ms</span>
+      <div class="args">${esc(JSON.stringify(a.args))}</div><div class="small">${esc(a.result.message || a.result.answer || JSON.stringify(a.result).slice(0, 220))}</div></div>`).join('') || '<div class="empty">None</div>';
+  }
+
+  $('#leads').innerHTML = [
+    ...S.test_drives.map(t => `<div class="item ok"><b>🚗 ${t.id}</b> ${esc(t.name)} · ${esc(t.phone)}<div class="small">${esc(t.model)} · ${esc(t.city)} · ${esc(t.date)} ${esc(t.time)}${t.home ? ' · home' : ''}</div></div>`),
+    ...S.leads.map(l => `<div class="item"><b>📇 ${l.id}</b> ${esc(l.name)} · ${esc(l.phone)} <span class="tag">${esc(l.temperature)}</span><div class="small">${esc(l.model)} ${esc(l.city)} · ${esc(l.interest)}</div></div>`)
+  ].join('') || '<div class="empty">None yet.</div>';
+
+  $('#outbox').innerHTML = [
+    ...S.whatsapp.map(w => `<div class="item"><b>💬 ${w.id}</b> → ${esc(w.to)} <span class="tag ok">${w.status}</span><pre>${esc(w.body)}</pre></div>`),
+    ...S.tickets.map(t => `<div class="item warn"><b>🎫 ${t.id}</b> ${esc(t.category)} · ${esc(t.severity)}<div class="small">${esc(t.name)} ${esc(t.phone)}: ${esc(t.description)}</div></div>`)
+  ].join('') || '<div class="empty">None yet.</div>';
+
+  $('#unanswered').innerHTML = S.unanswered.map(u => `<div class="item"><b>${esc(u.question)}</b><div class="muted small">${esc(u.reason)} · ${u.call_id}</div></div>`).join('') || '<div class="empty">None. The knowledge base covered everything.</div>';
+  $('#foot').textContent = `Model: ${S.model} · refreshed ${new Date().toLocaleTimeString()}`;
+}
+
+window.sel = id => { selected = selected === id ? null : id; render(); };
+window.claim = async id => { await fetch(`/api/handoffs/${id}/claim`, {method: 'POST'}); tick(); };
+async function tick(){ try { S = await (await fetch('/api/state')).json(); render(); } catch(e){} }
+tick(); setInterval(tick, 1500);
+</script>
+</body>
+</html>

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShowroomSaathi · Call</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">S</span> ShowroomSaathi <small>Saathi Motors · AI enquiry line</small></div>
+  <nav><a class="active" href="/">Call screen</a><a href="/dashboard" target="_blank">Staff dashboard ↗</a></nav>
+</header>
+
+<main class="call-layout">
+  <section class="panel call-panel">
+    <div class="call-head">
+      <div>
+        <div class="muted small">Calling</div>
+        <div class="h2">Saathi Motors enquiry line</div>
+        <div class="muted small" id="status">Ready · Hindi · Tamil · English · Hinglish · Tanglish</div>
+      </div>
+      <div class="meter"><div id="level"></div></div>
+      <button id="callBtn" class="btn call">📞 Start call</button>
+    </div>
+
+    <div id="transcript" class="transcript">
+      <div class="empty">Press <b>Start call</b> and speak naturally. You can interrupt Saathi at any time.<br>
+        Headphones recommended. You can also type below.</div>
+    </div>
+
+    <div class="chips" id="chips">
+      <button>Aurex ka Delhi mein on-road price kya hai?</button>
+      <button>Chennai-la Vela SX automatic stock irukka? Waiting period evlo?</button>
+      <button>What's the range of Tarang EV and how long does charging take?</button>
+      <button>Book a test drive for Vela in Bengaluru tomorrow at 11:30</button>
+      <button>Thoda discount milega kya? Aur EMI kitni banegi?</button>
+      <button>I want to talk to a real person</button>
+    </div>
+    <form id="textForm" class="textrow">
+      <input id="textIn" placeholder="Type to the agent (works during a call)…" autocomplete="off">
+      <button class="btn">Send</button>
+    </form>
+  </section>
+
+  <aside class="panel side">
+    <div class="h3">What Saathi is doing</div>
+    <div class="muted small">Tool calls, grounded data and handoff policy, live.</div>
+    <div id="actions" class="actions"><div class="empty">No actions yet.</div></div>
+  </aside>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+let ws, micCtx, micStream, playCtx, nextT = 0, sources = [], live = false;
+
+const WORKLET = `
+class Cap extends AudioWorkletProcessor {
+  constructor(){ super(); this.buf = new Int16Array(640); this.n = 0; }
+  process(inputs){
+    const ch = inputs[0][0]; if(!ch) return true;
+    let peak = 0;
+    for (let i=0;i<ch.length;i++){ const s=Math.max(-1,Math.min(1,ch[i])); peak=Math.max(peak,Math.abs(s));
+      this.buf[this.n++] = s<0? s*0x8000 : s*0x7fff;
+      if(this.n===this.buf.length){ this.port.postMessage({pcm:this.buf.buffer.slice(0)}); this.n=0; } }
+    this.port.postMessage({peak}); return true; } }
+registerProcessor('cap', Cap);`;
+
+function setStatus(t){ $('#status').textContent = t; }
+
+function bubble(role, text){
+  const tr = $('#transcript'); tr.querySelector('.empty')?.remove();
+  let last = tr.lastElementChild;
+  if (!last || last.dataset.role !== role || last.dataset.closed) {
+    last = document.createElement('div'); last.className = 'bubble ' + role; last.dataset.role = role;
+    last.innerHTML = `<span class="who">${role === 'user' ? 'Caller' : 'Saathi'}</span><span class="txt"></span>`;
+    tr.appendChild(last);
+  }
+  last.querySelector('.txt').textContent += text;
+  tr.scrollTop = tr.scrollHeight;
+}
+function closeBubbles(){ const l = $('#transcript').lastElementChild; if (l) l.dataset.closed = 1; }
+
+const TOOL_LABEL = {get_price_quote:'💰 Price quote', check_stock:'📦 Stock check', get_test_drive_slots:'🗓️ Slots',
+  book_test_drive:'🚗 Test drive booked', create_lead:'📇 CRM lead', send_whatsapp_quote:'💬 WhatsApp quote',
+  raise_complaint_ticket:'🎫 Complaint ticket', search_faq:'📚 FAQ lookup', escalate_to_human:'🧑‍💼 Handoff to staff'};
+
+function actionCard(html, cls=''){
+  const a = $('#actions'); a.querySelector('.empty')?.remove();
+  const d = document.createElement('div'); d.className = 'action ' + cls; d.innerHTML = html; a.prepend(d);
+}
+function esc(s){ return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+function onAction(ev){
+  const r = ev.result || {};
+  const ok = r.ok === true || r.found === true;
+  const bad = r.ok === false || r.found === false || r.error;
+  let detail = '';
+  if (ev.tool === 'get_price_quote' && r.prices) detail = r.prices.map(p => `${esc(p.variant)}: <b>${p.on_road}</b> on-road`).join('<br>') + `<br><span class="muted">${r.city} · valid till ${r.price_list_valid_until}</span>`;
+  else if (ev.tool === 'check_stock' && r.stock) detail = r.stock.map(s => `${esc(s.variant)}: ${s.in_stock ? '✅ ' + Object.entries(s.available_colours).map(([k,v])=>`${k} (${v})`).join(', ') : '⏳ ' + s.waiting_period_if_booked_now}`).join('<br>');
+  else detail = esc(r.message || r.answer || (r.free_slots && 'Free: ' + r.free_slots.join(', ')) || r.error || JSON.stringify(r));
+  const id = r.booking_id || r.lead_id || r.ticket_id || r.handoff_id || r.message_id || '';
+  actionCard(`<div class="ah"><b>${TOOL_LABEL[ev.tool] || ev.tool}</b><span class="muted small">${ev.ms} ms ${id ? '· ' + id : ''}</span></div>
+    <div class="args">${esc(Object.entries(ev.args).map(([k,v])=>`${k}=${v}`).join(' · '))}</div><div class="det">${detail}</div>`,
+    ev.tool === 'escalate_to_human' ? 'handoff' : bad ? 'warn' : ok ? 'ok' : '');
+}
+
+async function startCall(){
+  $('#callBtn').disabled = true; setStatus('Connecting…');
+  playCtx = new AudioContext({sampleRate: 24000}); nextT = 0;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+  } catch(e) { micStream = null; setStatus('No microphone, text-only mode'); }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/call`); ws.binaryType = 'arraybuffer';
+  ws.onopen = async () => {
+    live = true; $('#callBtn').disabled = false; $('#callBtn').textContent = '⏹ End call'; $('#callBtn').classList.add('end');
+    $('#transcript').innerHTML = ''; $('#actions').innerHTML = '<div class="empty">No actions yet.</div>';
+    if (micStream) {
+      micCtx = new AudioContext({sampleRate: 16000});
+      await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], {type:'application/javascript'})));
+      const node = new AudioWorkletNode(micCtx, 'cap');
+      node.port.onmessage = e => {
+        if (e.data.pcm && ws.readyState === 1) ws.send(e.data.pcm);
+        if (e.data.peak !== undefined) $('#level').style.width = Math.min(100, e.data.peak * 160) + '%';
+      };
+      micCtx.createMediaStreamSource(micStream).connect(node);
+    }
+  };
+  ws.onmessage = e => {
+    if (typeof e.data !== 'string') return play(e.data);
+    const ev = JSON.parse(e.data);
+    if (ev.type === 'call') setStatus(`Live · ${ev.call_id} · ${ev.model}`);
+    else if (ev.type === 'transcript') bubble(ev.role, ev.text);
+    else if (ev.type === 'interrupted') { stopPlayback(); closeBubbles(); }
+    else if (ev.type === 'action') onAction(ev);
+    else if (ev.type === 'policy') actionCard(`<div class="ah"><b>🛡️ Policy trigger: ${ev.reason.replace('_',' ')}</b></div><div class="det">Handoff required by dealer rules (enforced in code).</div>`, 'policy');
+    else if (ev.type === 'error') { setStatus('Error: ' + ev.message); }
+  };
+  ws.onclose = () => endCall(true);
+}
+
+function play(buf){
+  const i16 = new Int16Array(buf), f = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
+  const b = playCtx.createBuffer(1, f.length, 24000); b.copyToChannel(f, 0);
+  const s = playCtx.createBufferSource(); s.buffer = b; s.connect(playCtx.destination);
+  nextT = Math.max(nextT, playCtx.currentTime + 0.02); s.start(nextT); nextT += b.duration;
+  sources.push(s); s.onended = () => sources = sources.filter(x => x !== s);
+}
+function stopPlayback(){ sources.forEach(s => { try { s.stop(); } catch(e){} }); sources = []; nextT = 0; }
+
+function endCall(fromServer){
+  if (!live && !fromServer) return;
+  live = false;
+  try { ws && ws.readyState === 1 && ws.send(JSON.stringify({type:'end'})); } catch(e){}
+  micStream?.getTracks().forEach(t => t.stop()); micCtx?.close(); micCtx = null;
+  setTimeout(() => { stopPlayback(); playCtx?.close(); }, fromServer ? 0 : 300);
+  $('#callBtn').textContent = '📞 Start call'; $('#callBtn').classList.remove('end'); $('#callBtn').disabled = false;
+  $('#level').style.width = '0';
+  if (!$('#status').textContent.startsWith('Error')) setStatus('Call ended · see the staff dashboard for the summary');
+}
+
+$('#callBtn').onclick = () => live ? endCall(false) : startCall();
+function sendText(t){
+  if (!live || !t.trim()) { if (!live) setStatus('Start the call first'); return; }
+  stopPlayback(); ws.send(JSON.stringify({type:'text', text:t}));
+}
+$('#textForm').onsubmit = e => { e.preventDefault(); sendText($('#textIn').value); $('#textIn').value=''; };
+$('#chips').onclick = e => { if (e.target.tagName === 'BUTTON') sendText(e.target.textContent); };
+</script>
+</body>
+</html>
