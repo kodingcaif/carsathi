@@ -31,7 +31,12 @@ _client = None
 def client():
     global _client
     if _client is None:
-        _client = genai.Client()  # GEMINI_API_KEY, or GOOGLE_GENAI_USE_VERTEXAI=true + project/location
+        # Live models are served on v1beta; newer SDKs default to v1, which 404s for Live.
+        if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true"):
+            _client = genai.Client()
+        else:
+            api_version = os.getenv("GEMINI_API_VERSION", "v1beta")
+            _client = genai.Client(http_options=types.HttpOptions(api_version=api_version))
     return _client
 
 
