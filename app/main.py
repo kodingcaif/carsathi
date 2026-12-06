@@ -1,5 +1,6 @@
 """ShowroomSaathi voice gateway: browser <-> FastAPI WebSocket <-> Gemini Live API."""
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -58,7 +59,7 @@ def dashboard():
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "model": MODEL}
+    return {"ok": True, "model": _working_model or MODEL}
 
 
 @app.get("/api/state")
@@ -132,15 +133,51 @@ class Turn:
         self.awaiting_first_audio = False
 
 
+FALLBACK_MODELS = [m for m in os.getenv(
+    "LIVE_FALLBACK_MODELS",
+    "gemini-3.8-live,gemini-3.1-flash-live-preview,gemini-2.5-flash-native-audio-latest").split(",") if m]
+_working_model = None
+
+
+async def open_session(stack):
+    """Connect to the first Live model this key/region can use; remember it for later calls."""
+    global _working_model
+    order = [m for m in dict.fromkeys([_working_model, MODEL, *FALLBACK_MODELS]) if m]
+    last = None
+    for model in order:
+        try:
+            session = await stack.enter_async_context(client().aio.live.connect(model=model, config=live_config()))
+            if model != _working_model:
+                log.info("Live model in use: %s", model)
+            _working_model = model
+            return session, model
+        except Exception as e:  # model not found / not enabled -> try the next one
+            log.warning("Live model %s unavailable: %s", model, str(e)[:160])
+            last = e
+    raise last
+
+
+@app.get("/api/diag")
+def diag():
+    """Which Live models the configured key can see (names only, no secrets)."""
+    try:
+        names = [m.name for m in client().models.list()]
+        live = [n for n in names if "live" in n or "native-audio" in n]
+        return {"configured": MODEL, "working": _working_model, "live_models_visible": live}
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {str(e)[:200]}"}, status_code=500)
+
+
 @app.websocket("/ws/call")
 async def ws_call(ws: WebSocket):
     await ws.accept()
     call = store.new_call(channel="web")
     ctx = CallContext(call)
     turn = Turn(call, ws)
-    await turn.send({"type": "call", "call_id": call["id"], "model": MODEL})
     try:
-        async with client().aio.live.connect(model=MODEL, config=live_config()) as session:
+        async with contextlib.AsyncExitStack() as stack:
+            session, model = await open_session(stack)
+            await turn.send({"type": "call", "call_id": call["id"], "model": model})
             await session.send_realtime_input(text="(The caller has just connected. Greet them briefly.)")
 
             async def upstream():
