@@ -163,7 +163,9 @@ def diag():
     try:
         names = [m.name for m in client().models.list()]
         live = [n for n in names if "live" in n or "native-audio" in n]
-        return {"configured": MODEL, "working": _working_model, "live_models_visible": live}
+        key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        return {"configured": MODEL, "working": _working_model, "key_ends_with": key[-4:] if key else None,
+                "key_length": len(key), "total_models_visible": len(names), "live_models_visible": live}
     except Exception as e:
         return JSONResponse({"error": f"{type(e).__name__}: {str(e)[:200]}"}, status_code=500)
 
