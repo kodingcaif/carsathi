@@ -15,10 +15,13 @@
 <main class="call-layout">
   <section class="panel call-panel">
     <div class="call-head">
-      <div>
-        <div class="muted small">Calling</div>
-        <div class="h2">Saathi Motors enquiry line</div>
-        <div class="muted small" id="status">Ready · Hindi · Tamil · English · Hinglish · Tanglish</div>
+      <div class="call-id">
+        <div style="text-align:center"><div class="orb" id="orb" title="Saathi"></div><div class="orb-label" id="orbLabel">Saathi</div></div>
+        <div>
+          <div class="muted small">Calling</div>
+          <div class="h2">Saathi Motors enquiry line</div>
+          <div class="muted small" id="status">Ready · Hindi · Tamil · English · Hinglish · Tanglish</div>
+        </div>
       </div>
       <div class="meter"><div id="level"></div></div>
       <button id="callBtn" class="btn call">📞 Start call</button>
@@ -52,7 +55,27 @@
 
 <script>
 const $ = s => document.querySelector(s);
-let ws, micCtx, micStream, playCtx, nextT = 0, sources = [], live = false;
+let ws, micCtx, micStream, playCtx, outAnalyser, nextT = 0, sources = [], live = false, glowRAF = null;
+
+// ---- white glow while the agent speaks; intensity follows its voice level ----
+function setSpeaking(on){
+  document.body.classList.toggle('speaking', on);
+  $('#orbLabel').textContent = on ? 'Speaking…' : (live ? 'Listening' : 'Saathi');
+  const cur = [...document.querySelectorAll('.bubble.agent')].pop();
+  document.querySelectorAll('.bubble.agent.current').forEach(b => b.classList.remove('current'));
+  if (on && cur) cur.classList.add('current');
+  if (on && !glowRAF) glowLoop();
+  if (!on) document.documentElement.style.setProperty('--glow', 0);
+}
+function glowLoop(){
+  if (!document.body.classList.contains('speaking') || !outAnalyser) { glowRAF = null; return; }
+  const d = new Uint8Array(outAnalyser.fftSize); outAnalyser.getByteTimeDomainData(d);
+  let sum = 0; for (const v of d) { const x = (v - 128) / 128; sum += x * x; }
+  const lvl = Math.min(1, Math.sqrt(sum / d.length) * 4);
+  const prev = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--glow')) || 0;
+  document.documentElement.style.setProperty('--glow', (prev * 0.6 + lvl * 0.4).toFixed(3));
+  glowRAF = requestAnimationFrame(glowLoop);
+}
 
 const WORKLET = `
 class Cap extends AudioWorkletProcessor {
@@ -77,6 +100,10 @@ function bubble(role, text){
     tr.appendChild(last);
   }
   last.querySelector('.txt').textContent += text;
+  if (role === 'agent' && document.body.classList.contains('speaking') && !last.classList.contains('current')) {
+    document.querySelectorAll('.bubble.agent.current').forEach(b => b.classList.remove('current'));
+    last.classList.add('current');
+  }
   tr.scrollTop = tr.scrollHeight;
 }
 function closeBubbles(){ const l = $('#transcript').lastElementChild; if (l) l.dataset.closed = 1; }
@@ -108,13 +135,14 @@ function onAction(ev){
 async function startCall(){
   $('#callBtn').disabled = true; setStatus('Connecting…');
   playCtx = new AudioContext({sampleRate: 24000}); nextT = 0;
+  outAnalyser = playCtx.createAnalyser(); outAnalyser.fftSize = 512; outAnalyser.connect(playCtx.destination);
   try {
     micStream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
   } catch(e) { micStream = null; setStatus('No microphone, text-only mode'); }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(`${proto}://${location.host}/ws/call`); ws.binaryType = 'arraybuffer';
   ws.onopen = async () => {
-    live = true; $('#callBtn').disabled = false; $('#callBtn').textContent = '⏹ End call'; $('#callBtn').classList.add('end');
+    live = true; document.body.classList.add('live'); $('#orbLabel').textContent = 'Listening'; $('#callBtn').disabled = false; $('#callBtn').textContent = '⏹ End call'; $('#callBtn').classList.add('end');
     $('#transcript').innerHTML = ''; $('#actions').innerHTML = '<div class="empty">No actions yet.</div>';
     if (micStream) {
       micCtx = new AudioContext({sampleRate: 16000});
@@ -144,15 +172,16 @@ function play(buf){
   const i16 = new Int16Array(buf), f = new Float32Array(i16.length);
   for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
   const b = playCtx.createBuffer(1, f.length, 24000); b.copyToChannel(f, 0);
-  const s = playCtx.createBufferSource(); s.buffer = b; s.connect(playCtx.destination);
+  const s = playCtx.createBufferSource(); s.buffer = b; s.connect(outAnalyser);
   nextT = Math.max(nextT, playCtx.currentTime + 0.02); s.start(nextT); nextT += b.duration;
-  sources.push(s); s.onended = () => sources = sources.filter(x => x !== s);
+  sources.push(s); if (!document.body.classList.contains('speaking')) setSpeaking(true);
+  s.onended = () => { sources = sources.filter(x => x !== s); if (!sources.length) setSpeaking(false); };
 }
-function stopPlayback(){ sources.forEach(s => { try { s.stop(); } catch(e){} }); sources = []; nextT = 0; }
+function stopPlayback(){ sources.forEach(s => { s.onended = null; try { s.stop(); } catch(e){} }); sources = []; nextT = 0; setSpeaking(false); }
 
 function endCall(fromServer){
   if (!live && !fromServer) return;
-  live = false;
+  live = false; document.body.classList.remove('live');
   try { ws && ws.readyState === 1 && ws.send(JSON.stringify({type:'end'})); } catch(e){}
   micStream?.getTracks().forEach(t => t.stop()); micCtx?.close(); micCtx = null;
   setTimeout(() => { stopPlayback(); playCtx?.close(); }, fromServer ? 0 : 300);
